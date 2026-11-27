@@ -39,9 +39,45 @@ static bool elf_is_loadable_section(const GElf_Shdr *elf_shdr) {
          elf_shdr->sh_size != 0;
 }
 
+/* Translate a section's virtual address (sh_addr) into its load (physical)
+ * address using the PT_LOAD segment that contains it in the file. Sections
+ * that share a virtual address (e.g. overlays) can only be told apart by their
+ * load address, so that is where they have to be placed in the image. When no
+ * segment covers the section, or virtual and physical addresses are equal,
+ * sh_addr is returned unchanged. */
+static error elf_get_section_lma(Elf *elf, const GElf_Shdr *elf_shdr, uint64_t *lma) {
+  GElf_Phdr elf_phdr;
+  size_t phnum;
+  size_t i;
+
+  *lma = elf_shdr->sh_addr;
+
+  if (elf_getphdrnum(elf, &phnum) != 0)
+    return ERROR_BOOTROM_ELF;
+
+  for (i = 0; i < phnum; i++) {
+    if (gelf_getphdr(elf, i, &elf_phdr) != &elf_phdr)
+      return ERROR_BOOTROM_ELF;
+
+    if (elf_phdr.p_type != PT_LOAD)
+      continue;
+
+    if (elf_shdr->sh_offset < elf_phdr.p_offset ||
+        elf_shdr->sh_offset + elf_shdr->sh_size > elf_phdr.p_offset + elf_phdr.p_filesz)
+      continue;
+
+    *lma = elf_phdr.p_paddr + (elf_shdr->sh_offset - elf_phdr.p_offset);
+    return SUCCESS;
+  }
+
+  return SUCCESS;
+}
+
 static error elf_get_startaddr_endaddr(Elf *elf, uint32_t *start_addr, uint32_t *end_addr) {
   Elf_Scn *elf_scn = NULL;
   GElf_Shdr elf_shdr;
+  uint64_t lma;
+  error err;
   *start_addr = -1;
   *end_addr = 0;
 
@@ -52,11 +88,17 @@ static error elf_get_startaddr_endaddr(Elf *elf, uint32_t *start_addr, uint32_t 
     if (!elf_is_loadable_section(&elf_shdr))
       continue;
 
-    if (*start_addr > elf_shdr.sh_addr)
-      *start_addr = elf_shdr.sh_addr;
+    if ((err = elf_get_section_lma(elf, &elf_shdr, &lma)))
+      return err;
 
-    if (elf_shdr.sh_addr + elf_shdr.sh_size > *end_addr)
-      *end_addr = elf_shdr.sh_addr + elf_shdr.sh_size;
+    if (lma + elf_shdr.sh_size > UINT32_MAX)
+      return ERROR_BOOTROM_ELF;
+
+    if (*start_addr > lma)
+      *start_addr = lma;
+
+    if (lma + elf_shdr.sh_size > *end_addr)
+      *end_addr = lma + elf_shdr.sh_size;
   }
 
   return SUCCESS;
@@ -66,6 +108,8 @@ static error elf_create_image(Elf *elf, uint32_t start_addr, uint8_t *out_buf) {
   Elf_Scn *elf_scn = NULL;
   Elf_Data *elf_data;
   GElf_Shdr elf_shdr;
+  uint64_t lma;
+  error err;
 
   while ((elf_scn = elf_nextscn(elf, elf_scn)) != NULL) {
     if (gelf_getshdr(elf_scn, &elf_shdr) != &elf_shdr)
@@ -74,15 +118,16 @@ static error elf_create_image(Elf *elf, uint32_t start_addr, uint8_t *out_buf) {
     if (!elf_is_loadable_section(&elf_shdr))
       continue;
 
+    if ((err = elf_get_section_lma(elf, &elf_shdr, &lma)))
+      return err;
+
     elf_data = NULL;
 
     while ((elf_data = elf_rawdata(elf_scn, elf_data)) != NULL) {
       if (!elf_data->d_buf)
         return ERROR_BOOTROM_ELF;
 
-      memcpy(out_buf + elf_shdr.sh_addr + elf_data->d_off - start_addr,
-             elf_data->d_buf,
-             elf_data->d_size);
+      memcpy(out_buf + lma + elf_data->d_off - start_addr, elf_data->d_buf, elf_data->d_size);
     }
   }
 
