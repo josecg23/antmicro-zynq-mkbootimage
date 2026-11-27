@@ -41,8 +41,7 @@
 #include <sys/stat.h>
 
 /* A macro constructor of struct fmt */
-#define FORMAT(name, type, field, fmt) \
-  { name, offsetof(type, field), print_##fmt }
+#define FORMAT(name, type, field, fmt) {name, offsetof(type, field), print_##fmt}
 
 /* Calculate absolute value of a byte or word address */
 #define ABS_BADDR(base, addr) ((void *) ((uint8_t *) (base) + (addr)))
